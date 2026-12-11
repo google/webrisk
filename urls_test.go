@@ -500,3 +500,146 @@ func TestCanonicalURLUserinfoErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestParseURLLengthLimit(t *testing.T) {
+	prefix := "http://example.com/"
+	exactURL := prefix + strings.Repeat("a", maxURLLength-len(prefix))
+	nestedPrefix := "http://a/%" + strings.Repeat("25", 1022) + "41"
+	nestedAtLimitURL := nestedPrefix + strings.Repeat("A", maxURLLength-len(nestedPrefix))
+	wantNestedPath := "/A" + strings.Repeat("A", maxURLLength-len(nestedPrefix))
+
+	got, err := canonicalURL(exactURL)
+	if err != nil {
+		t.Fatalf("canonicalURL(len=%d) returned unexpected error: %v", len(exactURL), err)
+	}
+	if got != exactURL {
+		t.Errorf("canonicalURL(len=%d) = len %d, want len %d", len(exactURL), len(got), len(exactURL))
+	}
+	if !ValidURL(exactURL) {
+		t.Errorf("ValidURL(len=%d) = false, want true", len(exactURL))
+	}
+
+	gotPatterns, err := generatePatterns(nestedAtLimitURL)
+	if err != nil {
+		t.Fatalf("generatePatterns(nestedAtLimitURL, len=%d) returned unexpected error: %v", len(nestedAtLimitURL), err)
+	}
+	sort.Strings(gotPatterns)
+	wantPatterns := []string{"a/", "a" + wantNestedPath}
+	if diff := cmp.Diff(wantPatterns, gotPatterns); diff != "" {
+		t.Errorf("generatePatterns(nestedAtLimitURL) diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestParseURLLengthLimitErrors(t *testing.T) {
+	prefix := "http://example.com/"
+	tests := []struct {
+		name   string
+		rawURL string
+	}{
+		{
+			name:   "one_byte_over_limit",
+			rawURL: prefix + strings.Repeat("a", maxURLLength-len(prefix)+1),
+		},
+		{
+			name:   "nested_percent25_oversized",
+			rawURL: "http://a/%" + strings.Repeat("25", 1022) + "41" + strings.Repeat("A", maxURLLength),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if ValidURL(tc.rawURL) {
+				t.Errorf("ValidURL(len=%d) = true, want false", len(tc.rawURL))
+			}
+			gotURL, err := canonicalURL(tc.rawURL)
+			if err == nil {
+				t.Fatalf("canonicalURL(len=%d) = len %d, want error", len(tc.rawURL), len(gotURL))
+			}
+			if !strings.Contains(err.Error(), "exceeds") {
+				t.Errorf("canonicalURL(len=%d) error = %q, want substring %q", len(tc.rawURL), err.Error(), "exceeds")
+			}
+		})
+	}
+}
+
+func TestRecursiveUnescape(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "plain_ascii",
+			input: "http://example.com/path",
+			want:  "http://example.com/path",
+		},
+		{
+			name:  "single_escape",
+			input: "%41%42%43",
+			want:  "ABC",
+		},
+		{
+			name:  "nested_percent25_chain",
+			input: "%2525252525252525",
+			want:  "%",
+		},
+		{
+			name:  "encoded_percent_and_digits",
+			input: "%25%32%35",
+			want:  "%",
+		},
+		{
+			name:  "split_percent_formed_across_passes",
+			input: "%2%35%34%31",
+			want:  "A",
+		},
+		{
+			name:  "double_percent_prefix",
+			input: "%%325",
+			want:  "%",
+		},
+		{
+			name:  "malformed_percent_preserved",
+			input: "%%%25%32%35asd%%2%ZZ%",
+			want:  "%%%asd%%2%ZZ%",
+		},
+		{
+			name:  "wide_non_nested_escapes",
+			input: strings.Repeat("%25", 1025),
+			want:  strings.Repeat("%", 1025),
+		},
+		{
+			name:  "max_depth_minus_one_succeeds",
+			input: "%" + strings.Repeat("25", 1023),
+			want:  "%",
+		},
+		{
+			name:  "nested_percent25_with_padding",
+			input: "%" + strings.Repeat("25", 1022) + "41" + strings.Repeat("A", 6000),
+			want:  "A" + strings.Repeat("A", 6000),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := recursiveUnescape(tc.input)
+			if err != nil {
+				t.Fatalf("recursiveUnescape(%s) returned unexpected error: %v", tc.name, err)
+			}
+			if got != tc.want {
+				t.Errorf("recursiveUnescape(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecursiveUnescapeTooRecursive(t *testing.T) {
+	input := "%" + strings.Repeat("25", 1024)
+	got, err := recursiveUnescape(input)
+	if err == nil {
+		t.Fatalf("recursiveUnescape(depth=1024) = %q, want error", got)
+	}
+	if !strings.Contains(err.Error(), "too recursive") {
+		t.Errorf("recursiveUnescape(depth=1024) error = %q, want substring %q", err.Error(), "too recursive")
+	}
+}

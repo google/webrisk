@@ -188,18 +188,30 @@ func unescape(s string) string {
 }
 
 // recursiveUnescape unescapes the string s recursively until it cannot be
-// unescaped anymore. It reports an error if the unescaping process seemed to
-// have no end.
+// unescaped anymore. It reports an error if the unescaping process exceeds
+// maxDepth passes.
 func recursiveUnescape(s string) (string, error) {
 	const maxDepth = 1024
-	for i := 0; i < maxDepth; i++ {
-		t := unescape(s)
-		if t == s {
-			return s, nil
-		}
-		s = t
+	if strings.IndexByte(s, '%') < 0 {
+		return s, nil
 	}
-	return "", errors.New("webrisk: unescaping is too recursive")
+	buf := make([]byte, 0, len(s))
+	depths := make([]int, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		buf = append(buf, s[i])
+		depths = append(depths, 0)
+		for len(buf) >= 3 && buf[len(buf)-3] == '%' && isHex(buf[len(buf)-2]) && isHex(buf[len(buf)-1]) {
+			n := len(buf)
+			d := max(depths[n-3], depths[n-2], depths[n-1]) + 1
+			if d >= maxDepth {
+				return "", errors.New("webrisk: unescaping is too recursive")
+			}
+			b := unhex(buf[n-2])<<4 | unhex(buf[n-1])
+			buf = append(buf[:n-3], b)
+			depths = append(depths[:n-3], d)
+		}
+	}
+	return string(buf), nil
 }
 
 // normalizeEscape performs a recursive unescape and then escapes the string
@@ -319,8 +331,15 @@ func stripUserinfo(rawURL string) (string, error) {
 	return prefix + auth[at+1:], nil
 }
 
+// maxURLLength bounds the input to parseURL so an oversized URL cannot trigger
+// excessive allocation or CPU work during normalization and pattern generation.
+const maxURLLength = 8192
+
 // parseURL parses urlStr as a url.URL and reports an error if not possible.
 func parseURL(urlStr string) (parsedURL *url.URL, err error) {
+	if len(urlStr) > maxURLLength {
+		return nil, fmt.Errorf("webrisk: URL length %d exceeds %d bytes", len(urlStr), maxURLLength)
+	}
 	// For legacy reasons, this is a simplified version of the net/url logic.
 	//
 	// Few cases where net/url was not helpful:
